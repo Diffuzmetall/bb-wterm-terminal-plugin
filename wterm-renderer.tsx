@@ -117,8 +117,8 @@ export function computeFollowBottom(element: {
   return element.scrollHeight - element.scrollTop - element.clientHeight <= 1;
 }
 
-/** Keep wheel notches bounded while preserving small pixel deltas from trackpads. */
-export function terminalWheelDelta(
+/** Wheel distance in CSS pixels, with line and page deltas normalized. */
+export function terminalWheelPixels(
   deltaY: number,
   deltaMode: number,
   rowHeight: number,
@@ -137,10 +137,62 @@ export function terminalWheelDelta(
       : deltaMode === 2 && Number.isFinite(clientHeight) && clientHeight > 0
         ? clientHeight
         : 1;
-  const pixels = deltaY * unit;
+  return deltaY * unit;
+}
+
+/** Keep wheel notches bounded while preserving small pixel deltas from trackpads. */
+export function terminalWheelDelta(
+  deltaY: number,
+  deltaMode: number,
+  rowHeight: number,
+  clientHeight: number,
+): number {
+  const pixels = terminalWheelPixels(
+    deltaY,
+    deltaMode,
+    rowHeight,
+    clientHeight,
+  );
   const limit = rowHeight * MAX_WHEEL_SCROLL_ROWS;
   return Math.sign(pixels) * Math.min(Math.abs(pixels), limit);
 }
+
+export interface WheelNotchDecision {
+  /** Swallow this precision sliver instead of forwarding a whole wheel notch. */
+  swallow: boolean;
+  /** Travel to carry into the next wheel event. */
+  accumulator: number;
+}
+
+/**
+ * A mouse-reporting application (Herdr, a TUI) is handed one discrete wheel
+ * notch per event, so a precision device's slivers would each scroll a whole
+ * notch. Accumulate them and forward one notch per `notchPx` of travel; a line
+ * or page delta, or a delta already worth a notch, is a notch on its own.
+ */
+export function terminalWheelNotch(
+  accumulator: number,
+  pixels: number,
+  deltaMode: number,
+  notchPx: number,
+): WheelNotchDecision {
+  if (pixels === 0 || !Number.isFinite(notchPx) || notchPx <= 0) {
+    return { swallow: false, accumulator };
+  }
+  if (deltaMode !== 0 || Math.abs(pixels) >= notchPx) {
+    return { swallow: false, accumulator: 0 };
+  }
+  const total =
+    Math.sign(pixels) === Math.sign(accumulator)
+      ? accumulator + pixels
+      : pixels;
+  if (Math.abs(total) < notchPx) return { swallow: true, accumulator: total };
+  return {
+    swallow: false,
+    accumulator: total - Math.sign(total) * notchPx,
+  };
+}
+
 
 export function getAnyEventMouseModeState(core: AnyEventCore): {
   enabled: boolean;
@@ -1190,9 +1242,54 @@ export function WtermRenderer({
       onScroll();
       scroller.addEventListener("scroll", onScroll, { passive: true });
       scroller.addEventListener("wheel", onWheel, { passive: false });
+      /**
+       * `@wterm/dom` hands a mouse-reporting application one discrete notch per
+       * wheel event, so a precision device's slivers would each scroll a whole
+       * notch. Swallow them in the capture phase — ahead of that forwarding — and
+       * let one event per accumulated notch through.
+       */
+      const notchHost = scroller.parentElement;
+      let notchAccumulator = 0;
+      const onWheelCapture = (event: WheelEvent) => {
+        const bridge = terminalRef.current?.instance?.bridge;
+        if (
+          (bridge?.mouseTracking?.() ?? 0) === 0 ||
+          !(bridge?.mouseSgr?.() ?? false)
+        ) {
+          notchAccumulator = 0;
+          return;
+        }
+        if (
+          event.ctrlKey ||
+          event.metaKey ||
+          Math.abs(event.deltaX) > Math.abs(event.deltaY)
+        ) {
+          return;
+        }
+        const rowHeight = rowHeightPxRef.current;
+        const decision = terminalWheelNotch(
+          notchAccumulator,
+          terminalWheelPixels(
+            event.deltaY,
+            event.deltaMode,
+            rowHeight,
+            scroller.clientHeight,
+          ),
+          event.deltaMode,
+          rowHeight * MAX_WHEEL_SCROLL_ROWS,
+        );
+        notchAccumulator = decision.accumulator;
+        if (!decision.swallow) return;
+        event.preventDefault();
+        event.stopPropagation();
+      };
+      notchHost?.addEventListener("wheel", onWheelCapture, { capture: true });
       followScrollCleanupRef.current = () => {
         scroller.removeEventListener("scroll", onScroll);
         scroller.removeEventListener("wheel", onWheel);
+        notchHost?.removeEventListener("wheel", onWheelCapture, {
+          capture: true,
+        });
       };
     }
     if (refitTerminalAfterFontChange(instance)) {

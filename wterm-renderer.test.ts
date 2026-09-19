@@ -16,6 +16,8 @@ import {
   preloadGhosttyCore,
   supportAnyEventMouseMode,
   terminalWheelDelta,
+  terminalWheelNotch,
+  terminalWheelPixels,
   wtermWriteFailureMetadata,
   WtermResponseDeliveryError,
 } from "./wterm-renderer";
@@ -98,7 +100,63 @@ describe("terminal wheel scrolling", () => {
     );
     expect(source).toContain("if (\n          event.defaultPrevented ||");
   });
+
+  it("normalizes line and page deltas into pixels before either policy", () => {
+    expect(terminalWheelPixels(3, 1, 17, 500)).toBe(51);
+    expect(terminalWheelPixels(1, 2, 17, 500)).toBe(500);
+    expect(terminalWheelPixels(8, 0, 17, 500)).toBe(8);
+    expect(terminalWheelPixels(8, 0, 0, 500)).toBe(0);
+  });
+
+  it("forwards one notch per accumulated travel, not one per event", () => {
+    let accumulator = 0;
+    let forwarded = 0;
+    for (let i = 0; i < 10; i += 1) {
+      const decision = terminalWheelNotch(accumulator, 10, 0, 51);
+      accumulator = decision.accumulator;
+      if (!decision.swallow) forwarded += 1;
+    }
+    // 100px of precision travel is one notch worth 51px, plus the remainder.
+    expect(forwarded).toBe(1);
+    expect(accumulator).toBe(49);
+  });
+
+  it("treats a full-notch pixel delta and line or page deltas as discrete", () => {
+    const discrete = { swallow: false, accumulator: 0 };
+    expect(terminalWheelNotch(30, 100, 0, 51)).toEqual(discrete);
+    expect(terminalWheelNotch(30, 51, 0, 51)).toEqual(discrete);
+    expect(terminalWheelNotch(30, 34, 1, 51)).toEqual(discrete);
+    expect(terminalWheelNotch(30, 51, 2, 51)).toEqual(discrete);
+  });
+
+  it("drops carried travel when the direction reverses and fails open", () => {
+    expect(terminalWheelNotch(40, -10, 0, 51)).toEqual({
+      swallow: true,
+      accumulator: -10,
+    });
+    expect(terminalWheelNotch(40, 10, 0, 0)).toEqual({
+      swallow: false,
+      accumulator: 40,
+    });
+    expect(terminalWheelNotch(40, 0, 0, 51)).toEqual({
+      swallow: false,
+      accumulator: 40,
+    });
+  });
+
+  it("quantizes in the capture phase, before @wterm/dom forwards a notch", () => {
+    const source = readFileSync(
+      new URL("./wterm-renderer.tsx", import.meta.url),
+      "utf8",
+    );
+    expect(source).toContain(
+      'notchHost?.addEventListener("wheel", onWheelCapture, { capture: true });',
+    );
+    expect(source).toContain("bridge?.mouseTracking?.()");
+    expect(source).toMatch(/if \(!decision\.swallow\) return;\s+event\.preventDefault\(\);\s+event\.stopPropagation\(\);/);
+  });
 });
+
 
 describe("collapsed terminal sizes", () => {
   it("rejects the 1×1 size hidden tabs collapse into", () => {
